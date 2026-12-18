@@ -3,6 +3,7 @@ import { authenticate } from '../middleware/auth'
 import { prisma } from '../lib/prisma'
 import { AuthRequest } from '../middleware/auth'
 import { Response } from 'express'
+import { calculateSettlements, rawNetNIS, roundNetsFair } from '../utils/settlementCalc'
 
 const r = Router()
 
@@ -52,9 +53,10 @@ r.post('/:id/results', authenticate, async (req: AuthRequest, res: Response) => 
   try {
     const { results } = req.body
     const eventId = req.params.id
-    const round25 = (n: number) => Math.round(n / 25) * 25
-    for (const result of results) {
-      const netNIS = round25((result.finalChips - result.buyIns * 500) / 10)
+    // Round all players together so the totals match and a bigger loser never pays less
+    const fairNets = roundNetsFair(results.map((r: any) => rawNetNIS(r.finalChips, r.buyIns)))
+    for (const [idx, result] of results.entries()) {
+      const netNIS = fairNets[idx]
       if (result.userId) {
         await prisma.buyIn.upsert({
           where:  { eventId_userId: { eventId, userId: result.userId } },
@@ -135,15 +137,31 @@ r.get('/:id/settlements', authenticate, async (req: AuthRequest, res: Response) 
 r.post('/:id/settlements', authenticate, async (req: AuthRequest, res: Response) => {
   try {
     const eventId = req.params.id
-    const results = await prisma.result.findMany({
-      where:   { eventId },
-      include: { user: { select: { id: true, nickname: true } }, guest: true }
+    const [results, buyIns] = await Promise.all([
+      prisma.result.findMany({
+        where:   { eventId },
+        include: { user: { select: { id: true, nickname: true } }, guest: true }
+      }),
+      prisma.buyIn.findMany({ where: { eventId } }),
+    ])
+    const buyInMap = new Map(buyIns.map(b => [b.userId ?? b.guestId, b.count]))
+    // Settle from the exact (unrounded) results when chips and buy-ins are known,
+    // so the 25 NIS rounding is done once, fairly, for all players together.
+    const rawNets = results.map(r => {
+      const count = buyInMap.get(r.userId ?? r.guestId)
+      return count != null ? rawNetNIS(r.finalChips, count) : r.netNIS
     })
-    const { calculateSettlements } = await import('../utils/settlementCalc')
-    const balances = results.map(r => ({
+    const fairNets = roundNetsFair(rawNets)
+    // Keep the stored net results in line with what is actually paid
+    for (const [idx, r] of results.entries()) {
+      if (r.netNIS !== fairNets[idx]) {
+        await prisma.result.update({ where: { id: r.id }, data: { netNIS: fairNets[idx] } })
+      }
+    }
+    const balances = results.map((r, idx) => ({
       id:      r.userId ?? r.guestId!,
       name:    r.user?.nickname ?? r.guest?.name ?? 'Guest',
-      netNIS:  r.netNIS,
+      netNIS:  rawNets[idx],
       isGuest: !r.userId,
     }))
     const transactions = calculateSettlements(balances)

@@ -23,41 +23,16 @@
 import { PrismaClient } from '@prisma/client'
 import * as fs from 'fs'
 import * as path from 'path'
+import { calculateSettlements as calcSettlements } from '../src/utils/settlementCalc'
 
 const prisma = new PrismaClient()
 
 const ATLIT_GANG_ID = 'cmo1ug4a90000omv9bo180450'
 
-const round25 = (n: number) => Math.round(n / 25) * 25
-
+// Same fair 25 NIS rounding + settlement as the app (see src/utils/settlementCalc.ts)
 function calculateSettlements(balances: { id: string; name: string; netNIS: number; isGuest: boolean }[]) {
-  const creditors = balances.filter(b => b.netNIS > 0).sort((a, b) => b.netNIS - a.netNIS)
-  const debtors   = balances.filter(b => b.netNIS < 0).sort((a, b) => a.netNIS - b.netNIS)
-  const cred = creditors.map(c => ({ ...c, remaining: c.netNIS }))
-  const debt = debtors.map(d => ({ ...d, remaining: Math.abs(d.netNIS) }))
-  const txns: { from: string; fromName: string; to: string; toName: string; amount: number; fromIsGuest: boolean; toIsGuest: boolean }[] = []
-
-  let i = 0, j = 0
-  while (i < debt.length && j < cred.length) {
-    const amount  = Math.min(debt[i].remaining, cred[j].remaining)
-    const rounded = round25(amount)
-    if (rounded > 0) {
-      txns.push({
-        from:        debt[i].id,
-        fromName:    debt[i].name,
-        to:          cred[j].id,
-        toName:      cred[j].name,
-        amount:      rounded,
-        fromIsGuest: debt[i].isGuest,
-        toIsGuest:   cred[j].isGuest,
-      })
-    }
-    debt[i].remaining -= amount
-    cred[j].remaining -= amount
-    if (debt[i].remaining < 0.01) i++
-    if (cred[j].remaining < 0.01) j++
-  }
-  return txns
+  const guest = new Map(balances.map(b => [b.id, b.isGuest]))
+  return calcSettlements(balances).map(t => ({ ...t, fromIsGuest: !!guest.get(t.from), toIsGuest: !!guest.get(t.to) }))
 }
 
 async function main() {
